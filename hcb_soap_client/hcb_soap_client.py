@@ -1,7 +1,9 @@
 """Connect to HCB soap api."""
 
+from collections.abc import Callable
 from types import TracebackType
 from typing import Self
+from urllib.parse import urlsplit
 
 import aiohttp
 from lxml import etree
@@ -13,6 +15,7 @@ from .stop_response import StopResponse
 
 # App version used in headers and parameters
 APP_VERSION = "3.6.0"
+DEFAULT_URL = "https://api.synovia.com/SynoviaApi.svc"
 
 # Namespace definitions
 SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/"
@@ -29,7 +32,6 @@ DEFAULT_HEADERS = {
     "user-agent": f"hctb/{APP_VERSION} App-Press/{APP_VERSION}",
     "cache-control": "no-cache",
     "content-type": "text/xml",
-    "host": "api.synovia.com",
     "connection": "Keep-Alive",
     "accept-encoding": "gzip",
     "cookie": "SRV=prdweb1",
@@ -43,6 +45,53 @@ class HcbApiError(Exception):
         """Initialize the exception."""
         super().__init__(message)
         self.status_code = status_code
+
+
+def _validate_url(url: str, *, allow_custom_endpoint: bool) -> str:
+    """Validate an endpoint without including its contents in error messages."""
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        msg = "Invalid API endpoint."
+        raise ValueError(msg) from None
+    if (
+        parsed.scheme != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        msg = (
+            "API endpoints require HTTPS and must not contain credentials, "
+            "queries, or fragments."
+        )
+        raise ValueError(msg)
+    if not allow_custom_endpoint and (
+        hostname != "api.synovia.com"
+        or port not in (None, 443)
+        or parsed.path != "/SynoviaApi.svc"
+    ):
+        msg = "Custom API endpoints require allow_custom_endpoint=True."
+        raise ValueError(msg)
+    return url
+
+
+def _parse_response[T](response_text: str, parser: Callable[[str], T]) -> T:
+    """Keep malformed API response contents out of public client errors."""
+    try:
+        return parser(response_text)
+    except (etree.XMLSyntaxError, ValueError, OverflowError):
+        msg = "Unable to parse API response."
+        raise HcbApiError(msg) from None
+
+
+def _parse_school_id(response_text: str) -> str:
+    """Extract the district ID from a response."""
+    root = etree.fromstring(response_text.encode())
+    return xpath_attr(root, "//*[local-name()='Customer']/@ID")
 
 
 def _build_soap_envelope(method: str, params: list[tuple[str, str]]) -> bytes:
@@ -67,9 +116,13 @@ class HcbSoapClient:
         self,
         url: str | None = None,
         session: aiohttp.ClientSession | None = None,
+        *,
+        allow_custom_endpoint: bool = False,
     ) -> None:
         """Create an instance of the client."""
-        self._url = url or "https://api.synovia.com/SynoviaApi.svc"
+        self._url = _validate_url(
+            url or DEFAULT_URL, allow_custom_endpoint=allow_custom_endpoint
+        )
         self._session = session
         self._owns_session = session is None
 
@@ -101,7 +154,7 @@ class HcbSoapClient:
         # Use existing session or create a temporary one
         if self._session is not None:
             async with self._session.post(
-                self._url, data=payload, headers=headers
+                self._url, data=payload, headers=headers, allow_redirects=False
             ) as response:
                 await self._check_response(response)
                 return await response.text()
@@ -109,23 +162,24 @@ class HcbSoapClient:
         # Fallback: create session for single request (less efficient)
         async with (
             aiohttp.ClientSession() as session,
-            session.post(self._url, data=payload, headers=headers) as response,
+            session.post(
+                self._url, data=payload, headers=headers, allow_redirects=False
+            ) as response,
         ):
             await self._check_response(response)
             return await response.text()
 
     async def _check_response(self, response: aiohttp.ClientResponse) -> None:
         """Check the response for errors and raise if necessary."""
-        if response.status >= 400:  # noqa: PLR2004
-            text = await response.text()
-            msg = f"API request failed with status {response.status}: {text[:200]}"
+        if response.status >= 300:  # noqa: PLR2004
+            # Do not read or include response bodies or redirect destinations.
+            msg = f"API request failed with status {response.status}."
             raise HcbApiError(msg, status_code=response.status)
 
     async def get_school_id(self, school_code: str) -> str:
         """Return the school ID from the api."""
         response_text = await self._request("s1100", [("P1", school_code)])
-        root = etree.fromstring(response_text.encode())
-        return xpath_attr(root, "//*[local-name()='Customer']/@ID")
+        return _parse_response(response_text, _parse_school_id)
 
     async def get_parent_info(
         self, school_id: str, username: str, password: str
@@ -141,7 +195,7 @@ class HcbSoapClient:
             ("P7", ""),
         ]
         response_text = await self._request("s1157", params)
-        return AccountResponse.from_text(response_text)
+        return _parse_response(response_text, AccountResponse.from_text)
 
     async def get_stop_info(
         self, school_id: str, parent_id: str, student_id: str, time_of_day_id: str
@@ -159,4 +213,4 @@ class HcbSoapClient:
             ("P9", "english"),
         ]
         response_text = await self._request("s1158", params)
-        return StopResponse.from_text(response_text)
+        return _parse_response(response_text, StopResponse.from_text)
