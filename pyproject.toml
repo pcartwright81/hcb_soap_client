@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hcb_soap_client"
-version = "0.1.5"
+version = "0.2.0"
 description = "Soap client for Here Comes the Bus"
 readme = "README.md"
 license = {text = "MIT"}
@@ -58,8 +58,6 @@ addopts = "--cov-report=xml:coverage.xml --cov-report=term-missing --cov=hcb_soa
 exclude_also = [
     "raise NotImplementedError",
     "if TYPE_CHECKING:",
-    "if isinstance\\(value,",  # Pydantic validator type guards
-    "if value == \"\":",  # Empty string guards in validators
 ]
 
 [tool.coverage.run]
@@ -69,7 +67,7 @@ omit = [
 
 # Ruff configuration (merged from .ruff.toml)
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = [

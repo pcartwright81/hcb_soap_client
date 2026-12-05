@@ -43,3 +43,13 @@ def test_account_response_from_dict() -> None:
         begin_time=time(hour=13, minute=30, second=0),
         end_time=time(hour=23, minute=59, second=59),
     )
+
+
+def test_account_response_redacts_pii_in_repr() -> None:
+    """Ensure sensitive account and student fields are excluded from repr()."""
+    account_response = AccountResponse.from_text(read_file("s1157.xml"))
+    rendered = repr(account_response)
+    assert "55503A65D2F448AC8DB5F8181B305281" not in rendered
+    assert "Test1" not in rendered
+    assert "Student1" not in rendered
+    assert "DC90F9C55C6142519C9CC9EFA1847922" not in rendered

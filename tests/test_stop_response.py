@@ -133,3 +133,81 @@ def test_stop_response_from_dict_pm() -> None:
     assert stop_response.student_stops[1].esn == "123456"
     assert stop_response.student_stops[1].tier_start_time == time(5, 42, 0)
     assert stop_response.student_stops[1].bus_visibility_start_offset == 0
+
+
+def test_vehicle_location_empty_attrs_and_roundtrip() -> None:
+    """Empty numeric attributes default to 0 and bool/datetime round-trips cleanly."""
+    xml = (
+        '<Root><VehicleLocation Name="20-05" Latitude="" Longitude="" '
+        'LogTime="10/31/2024 7:00:00 AM" Ignition="Y" Latent="Yes" '
+        'TimeZoneOffset="" Heading="N" Speed="" Address="Main St" '
+        'MessageCode="" DisplayOnMap="Y" /></Root>'
+    )
+    stop_response = StopResponse.from_text(xml)
+    assert stop_response.vehicle_location is not None
+    loc = stop_response.vehicle_location
+    assert loc.latitude == 0.0
+    assert loc.longitude == 0.0
+    assert loc.time_zone_offset == 0
+    assert loc.speed == 0
+    assert loc.message_code == 0
+    assert loc.ignition is True
+    assert loc.latent is True
+    assert loc.display_on_map is True
+
+    # Round-trip through model_dump() must preserve booleans and datetime
+    from hcb_soap_client import VehicleLocation  # noqa: PLC0415
+
+    restored = VehicleLocation.model_validate(loc.model_dump())
+    assert restored == loc
+    assert restored.ignition is True
+    assert restored.display_on_map is True
+
+
+def test_stop_response_redacts_pii_in_repr() -> None:
+    """Ensure sensitive stop and vehicle fields are excluded from repr()."""
+    stop_response = StopResponse.from_text(read_file("s1158_AM.xml"))
+    rendered = repr(stop_response)
+    assert "Endeavor Elementary School" not in rendered
+    assert "34.7902536" not in rendered
+    assert "-86.782654999999991" not in rendered
+    assert "275FD0B6-3836-4FAE-A185-14C0C1ED861D" not in rendered
+
+
+def test_parsing_edge_cases_and_xxe_hardening() -> None:
+    """Verify time, float, XML entity hardening, and XPath helpers."""
+    import pytest  # noqa: PLC0415
+    from lxml import etree  # noqa: PLC0415
+
+    from hcb_soap_client._parsing import (  # noqa: PLC0415
+        parse_float_str,
+        parse_int_str,
+        parse_time_str,
+        parse_xml_bytes,
+        xpath_attr,
+        xpath_element,
+        xpath_elements,
+    )
+
+    assert parse_time_str("07:30") == time(7, 30, 0)
+    with pytest.raises(ValueError, match="Invalid time format"):
+        parse_time_str("12")
+
+    assert parse_int_str("") == 0
+    with pytest.raises(ValueError, match="Non-finite"):
+        parse_float_str("nan")
+    with pytest.raises(ValueError, match="Non-finite"):
+        parse_float_str("inf")
+
+    # Entity expansion is disabled
+    xxe_xml = (
+        b'<!DOCTYPE foo [<!ENTITY secret "EXPANDED">]>'
+        b"<Root><Item>&secret;</Item></Root>"
+    )
+    root = parse_xml_bytes(xxe_xml)
+    assert root[0].text != "EXPANDED"
+
+    # XPath helpers handle missing / non-list results safely
+    assert xpath_attr(root, etree.XPath("//Missing/@ID")) == ""
+    assert xpath_element(root, etree.XPath("//Missing")) is None
+    assert xpath_elements(root, etree.XPath("count(//Item)")) == []
