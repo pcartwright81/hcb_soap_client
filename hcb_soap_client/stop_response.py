@@ -1,59 +1,45 @@
 """Define a stop object."""
 
-from datetime import datetime, time
-from typing import Annotated, Self
+from typing import Self
 
-from dateutil import parser
 from lxml import etree
-from pydantic import BaseModel, BeforeValidator
+from pydantic import BaseModel, Field
 
-from . import parse_time_str, parse_yn_bool, xpath_element, xpath_elements
+from ._parsing import (
+    DateTimeStr,
+    FloatStr,
+    IntStr,
+    TimeStr,
+    YNBool,
+    parse_xml_bytes,
+    xpath_element,
+    xpath_elements,
+)
 
-# Type aliases for cleaner field definitions
-TimeStr = Annotated[time, BeforeValidator(parse_time_str)]
-YNBool = Annotated[bool, BeforeValidator(parse_yn_bool)]
-
-
-def _parse_float(value: str) -> float:
-    """Parse float from string, defaulting to 0 for empty."""
-    return 0.0 if value == "" else float(value)
-
-
-def _parse_int(value: str) -> int:
-    """Parse int from string, defaulting to 0 for empty."""
-    return 0 if value == "" else int(value)
-
-
-def _parse_datetime(value: str) -> datetime:
-    """Parse datetime string."""
-    return parser.parse(value)
-
-
-FloatStr = Annotated[float, BeforeValidator(_parse_float)]
-IntStr = Annotated[int, BeforeValidator(_parse_int)]
-DateTimeStr = Annotated[datetime, BeforeValidator(_parse_datetime)]
+_VEHICLE_LOCATION_XPATH = etree.XPath("//*[local-name()='VehicleLocation']")
+_STUDENT_STOP_XPATH = etree.XPath("//*[local-name()='StudentStop']")
 
 
 class StudentStop(BaseModel):
     """Define a student stop."""
 
-    name: str
-    latitude: FloatStr
-    longitude: FloatStr
+    name: str = Field(repr=False)
+    latitude: FloatStr = Field(repr=False)
+    longitude: FloatStr = Field(repr=False)
     start_time: TimeStr
     stop_type: str
     substitute_vehicle_name: str
     vehicle_name: str
-    stop_id: str
+    stop_id: str = Field(repr=False)
     arrival_time: TimeStr
     time_of_day_id: str
-    vehicle_id: str
-    esn: str
+    vehicle_id: str = Field(repr=False)
+    esn: str = Field(repr=False)
     tier_start_time: TimeStr
     bus_visibility_start_offset: IntStr
 
     @classmethod
-    def from_element(cls, elem: etree._Element) -> "StudentStop":
+    def from_element(cls, elem: etree._Element) -> Self:
         """Create from lxml element."""
         return cls(
             name=elem.get("Name", ""),
@@ -76,21 +62,21 @@ class StudentStop(BaseModel):
 class VehicleLocation(BaseModel):
     """Define a student vehicle location."""
 
-    name: str
-    latitude: FloatStr
-    longitude: FloatStr
+    name: str = Field(repr=False)
+    latitude: FloatStr = Field(repr=False)
+    longitude: FloatStr = Field(repr=False)
     log_time: DateTimeStr
     ignition: YNBool
     latent: YNBool
-    time_zone_offset: int
+    time_zone_offset: IntStr
     heading: str
-    speed: int
-    address: str
-    message_code: int
+    speed: IntStr
+    address: str = Field(repr=False)
+    message_code: IntStr
     display_on_map: YNBool
 
     @classmethod
-    def from_element(cls, elem: etree._Element) -> "VehicleLocation":
+    def from_element(cls, elem: etree._Element) -> Self:
         """Create from lxml element."""
         return cls(
             name=elem.get("Name", ""),
@@ -99,11 +85,11 @@ class VehicleLocation(BaseModel):
             log_time=elem.get("LogTime", ""),
             ignition=elem.get("Ignition", "N"),
             latent=elem.get("Latent", "N"),
-            time_zone_offset=int(elem.get("TimeZoneOffset", "0")),
+            time_zone_offset=elem.get("TimeZoneOffset", "0"),
             heading=elem.get("Heading", ""),
-            speed=int(elem.get("Speed", "0")),
+            speed=elem.get("Speed", "0"),
             address=elem.get("Address", ""),
-            message_code=int(elem.get("MessageCode", "0")),
+            message_code=elem.get("MessageCode", "0"),
             display_on_map=elem.get("DisplayOnMap", "N"),
         )
 
@@ -115,18 +101,26 @@ class StopResponse(BaseModel):
     student_stops: list[StudentStop]
 
     @classmethod
-    def from_text(cls, response_text: str) -> Self:
-        """Create a new instance from text."""
-        root = etree.fromstring(response_text.encode())
-
-        vehicle_elem = xpath_element(root, "//*[local-name()='VehicleLocation']")
+    def from_root(cls, root: etree._Element) -> Self:
+        """Create a new instance from a parsed XML root element."""
+        vehicle_elem = xpath_element(root, _VEHICLE_LOCATION_XPATH)
         vehicle_location = (
             VehicleLocation.from_element(vehicle_elem)
             if vehicle_elem is not None
             else None
         )
 
-        stop_elements = xpath_elements(root, "//*[local-name()='StudentStop']")
+        stop_elements = xpath_elements(root, _STUDENT_STOP_XPATH)
         student_stops = [StudentStop.from_element(e) for e in stop_elements]
 
         return cls(vehicle_location=vehicle_location, student_stops=student_stops)
+
+    @classmethod
+    def from_bytes(cls, response_bytes: bytes) -> Self:
+        """Create a new instance from XML bytes."""
+        return cls.from_root(parse_xml_bytes(response_bytes))
+
+    @classmethod
+    def from_text(cls, response_text: str) -> Self:
+        """Create a new instance from text."""
+        return cls.from_bytes(response_text.encode())
