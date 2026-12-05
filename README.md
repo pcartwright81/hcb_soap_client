@@ -34,8 +34,7 @@ async def main():
 
         # Login and get parent/account info
         account = await client.get_parent_info(school_id, "username", "password")
-        print(f"Account ID: {account.account_id}")
-        print(f"Students: {[s.first_name for s in account.students]}")
+        print(f"Linked students: {len(account.students)}")
 
         # Get bus stop info for a student
         for student in account.students:
@@ -47,9 +46,9 @@ async def main():
                 HcbSoapClient.AM_ID,  # or HcbSoapClient.PM_ID
             )
 
-            if stops.vehicle_location:
-                print(f"Bus location: {stops.vehicle_location.address}")
-                print(f"Speed: {stops.vehicle_location.speed} mph")
+            if stops.vehicle_location and stops.vehicle_location.display_on_map:
+                # Use the location in your application without logging it.
+                print("A visible bus location was returned.")
 
 
 asyncio.run(main())
@@ -86,11 +85,43 @@ async def custom_session_example():
 #### Constructor
 
 ```python
-HcbSoapClient(url: str | None = None, session: aiohttp.ClientSession | None = None)
+HcbSoapClient(
+    url: str | None = None,
+    session: aiohttp.ClientSession | None = None,
+    *,
+    allow_custom_endpoint: bool = False,
+)
 ```
 
-- `url`: Optional custom API endpoint (defaults to production URL)
+- `url`: Defaults to `https://api.synovia.com/SynoviaApi.svc`.
 - `session`: Optional aiohttp session to reuse
+- `allow_custom_endpoint`: Set to `True` only for an explicitly trusted alternate
+  endpoint. Existing callers using an alternate endpoint must add this argument.
+  All endpoints require HTTPS and reject embedded credentials, queries, and
+  fragments. The SDK supplies no HTTP `Host` override; aiohttp derives it from
+  the selected endpoint.
+
+### Privacy and transport behavior
+
+Requests never follow HTTP redirects. Redirects and HTTP errors raise `HcbApiError`
+with the status code but no response body or destination URL. Malformed API
+responses also raise `HcbApiError` without including rejected input. Low-level
+model constructors and `from_text()` methods retain their normal validation
+exceptions; use the client's API methods when handling remote responses.
+
+Credentials are sent to the selected endpoint in the login XML body. Use the
+default endpoint unless you intentionally trust an alternate service with those
+credentials. A caller-provided session must preserve TLS verification; avoid
+request tracing or error reporting that captures payloads or local variables.
+
+Response models contain names, identifiers, stop addresses, and precise locations.
+Do not log model representations, dumps, raw XML, or validation errors. The models
+retain a hidden vehicle's position for callers to interpret; check
+`display_on_map` before displaying or forwarding it. A visible marker alone does
+not establish GPS freshness or confirm that a child is on the bus.
+
+Deploy applications with reviewed, patched dependencies and a hash-locked
+requirements file. The SDK's minimum versions are not a deployment lock.
 
 #### Class Attributes
 
