@@ -12,16 +12,17 @@ from ._parsing import (
     ImmutableModel,
     OptionalTimeStr,
     XmlModel,
-    xpath_attr,
-    xpath_element,
     xpath_elements,
 )
 
 if TYPE_CHECKING:
     from lxml.etree import _Element
 
+MAX_STUDENTS = 100
+MAX_TIME_OF_DAYS = 50
+
 _PARENT_LOGIN_XPATH = etree.XPath("./api:ParentLogin", namespaces=NSMAP)
-_ACCOUNT_ID_XPATH = etree.XPath("./api:Account/@ID", namespaces=NSMAP)
+_ACCOUNT_XPATH = etree.XPath("./api:Account", namespaces=NSMAP)
 _STUDENT_XPATH = etree.XPath("./api:LinkedStudents/api:Student", namespaces=NSMAP)
 _TIME_OF_DAY_XPATH = etree.XPath("./api:TimeOfDays/api:TimeOfDay", namespaces=NSMAP)
 
@@ -70,32 +71,48 @@ class AccountResponse(XmlModel):
     """Parent account info."""
 
     account_id: NonEmptyStr = Field(repr=False)
-    students: list[Student]
-    times: list[TimeOfDay]
+    students: tuple[Student, ...]
+    times: tuple[TimeOfDay, ...]
 
     def get_time_of_day(self, name: str) -> TimeOfDay | None:
-        """Return the first TimeOfDay matching name (exact or suffix)."""
+        """Return the first TimeOfDay matching name (preferring exact over suffix)."""
         target = name.strip().lower()
         if not target:
             return None
+        suffix = f"_{target}"
+        suffix_match: TimeOfDay | None = None
         for entry in self.times:
-            lowered = entry.name.lower()
-            if lowered == target or lowered.endswith(f"_{target}"):
+            lowered = entry.name.strip().lower()
+            if lowered == target:
                 return entry
-        return None
+            if suffix_match is None and lowered.endswith(suffix):
+                suffix_match = entry
+        return suffix_match
 
     @classmethod
     def from_api_root(cls, api_root: _Element) -> Self:
         """Create a new instance from a validated SynoviaApi XML element."""
-        parent_login = xpath_element(api_root, _PARENT_LOGIN_XPATH)
-        if parent_login is None:
-            msg = "Missing ParentLogin payload in API response."
+        parent_logins = xpath_elements(api_root, _PARENT_LOGIN_XPATH)
+        if len(parent_logins) != 1:
+            msg = "Missing or ambiguous ParentLogin payload in API response."
             raise ValueError(msg)
+        parent_login = parent_logins[0]
 
-        account_id = xpath_attr(parent_login, _ACCOUNT_ID_XPATH).strip()
+        account_elems = xpath_elements(parent_login, _ACCOUNT_XPATH)
+        if len(account_elems) > 1:
+            msg = "Ambiguous Account elements in API response."
+            raise ValueError(msg)
+        account_id = account_elems[0].get("ID", "").strip() if account_elems else ""
         student_elements = xpath_elements(parent_login, _STUDENT_XPATH)
-        students = [Student.from_element(e) for e in student_elements]
+        if len(student_elements) > MAX_STUDENTS:
+            msg = "Too many Student elements in API response."
+            raise ValueError(msg)
+        students = tuple(Student.from_element(e) for e in student_elements)
+
         time_elements = xpath_elements(parent_login, _TIME_OF_DAY_XPATH)
-        times = [TimeOfDay.from_element(e) for e in time_elements]
+        if len(time_elements) > MAX_TIME_OF_DAYS:
+            msg = "Too many TimeOfDay elements in API response."
+            raise ValueError(msg)
+        times = tuple(TimeOfDay.from_element(e) for e in time_elements)
 
         return cls(account_id=account_id, students=students, times=times)

@@ -16,13 +16,13 @@ from hcb_soap_client._parsing import (
     parse_optional_datetime_str,
     parse_optional_float_str,
     parse_optional_time_str,
+    parse_soap_envelope,
     parse_time_str,
     parse_xml_bytes,
     parse_yn_bool,
-    xpath_attr,
-    xpath_element,
     xpath_elements,
 )
+from hcb_soap_client.stop_response import MAX_STUDENT_STOPS
 from tests import read_file
 
 
@@ -31,6 +31,8 @@ def test_stop_response_from_dict_am() -> None:
     response_text = read_file("s1158_AM.xml")
 
     stop_response = StopResponse.from_text(response_text)
+    assert isinstance(stop_response.student_stops, tuple)
+    assert isinstance(hash(stop_response), int)
     assert stop_response.vehicle_location is not None
     assert stop_response.vehicle_location.name == "20-05"
     assert stop_response.vehicle_location.latitude == 34.7902536
@@ -205,10 +207,17 @@ def test_vehicle_location_empty_attrs_and_roundtrip() -> None:
 def test_stop_response_missing_container_and_multiple_vehicles(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Missing GetStudentStops raises ValueError; multiple VehicleLocations warn."""
-    with pytest.raises(ValueError, match="Missing GetStudentStops"):
+    """Missing/ambiguous GetStudentStops raise ValueError; multiple vehicles warn."""
+    with pytest.raises(ValueError, match="GetStudentStops"):
         StopResponse.from_text(
             '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" /></SynoviaApi>'
+        )
+
+    with pytest.raises(ValueError, match="GetStudentStops"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops /><GetStudentStops />"
+            "</GetStudentStopsAndScans></SynoviaApi>"
         )
 
     xml_empty = (
@@ -218,7 +227,7 @@ def test_stop_response_missing_container_and_multiple_vehicles(
     )
     empty = StopResponse.from_text(xml_empty)
     assert empty.vehicle_location is None
-    assert empty.student_stops == []
+    assert empty.student_stops == ()
 
     xml_multi = (
         '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
@@ -232,6 +241,15 @@ def test_stop_response_missing_container_and_multiple_vehicles(
     assert multi.vehicle_location.name == "V1"
     assert "Multiple VehicleLocation" in caplog.text
 
+    too_many_stops = "<StudentStop />" * (MAX_STUDENT_STOPS + 1)
+    with pytest.raises(ValueError, match="Too many StudentStop"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops>"
+            f"<StudentStops>{too_many_stops}</StudentStops>"
+            "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
+        )
+
 
 def test_stop_response_redacts_pii_in_repr() -> None:
     """Ensure sensitive stop and vehicle fields are excluded from repr()."""
@@ -244,8 +262,8 @@ def test_stop_response_redacts_pii_in_repr() -> None:
     assert "20-05" not in rendered
 
 
-def test_stop_response_rejects_out_of_range_values() -> None:
-    """Out-of-range coordinates, speed, and timezone offset fail validation."""
+def test_stop_response_rejects_out_of_range_and_partial_coords() -> None:
+    """Out-of-range values and half-missing coordinate pairs fail validation."""
     with pytest.raises(ValueError, match="latitude"):
         StopResponse.from_text(
             '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
@@ -258,6 +276,20 @@ def test_stop_response_rejects_out_of_range_values() -> None:
             '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
             "<GetStudentStopsAndScans><GetStudentStops><StudentStops>"
             '<StudentStop Latitude="0" Longitude="-190.0" />'
+            "</StudentStops></GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
+        )
+    with pytest.raises(ValueError, match="both be set"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops>"
+            '<VehicleLocation Latitude="34.79" Longitude="" />'
+            "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
+        )
+    with pytest.raises(ValueError, match="both be set"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops><StudentStops>"
+            '<StudentStop Latitude="" Longitude="-86.78" />'
             "</StudentStops></GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
         )
     with pytest.raises(ValueError, match="speed"):
@@ -310,29 +342,41 @@ def test_parsing_edge_cases_and_xxe_hardening() -> None:
         with pytest.raises(ValueError, match="Invalid boolean value"):
             parse_yn_bool(bad_bool)
 
-    # Numeric parsing
+    # Numeric parsing (sanitized errors, bounded digits, no underscores)
     assert parse_int_str("") == 0
     assert parse_int_str("  ") == 0
+    assert parse_int_str("-42") == -42
     assert parse_int_str(42) == 42
-    for bad_int in (True, None, 3.14):
-        with pytest.raises(ValueError, match="Invalid integer value"):
+    for bad_int in (True, None, 3.14, "PRIVATE_INT", "1_000", "9" * 20, 10**20):
+        with pytest.raises(ValueError, match="Invalid integer value") as int_exc:
             parse_int_str(bad_int)
+        assert "PRIVATE_INT" not in str(int_exc.value)
 
     assert parse_optional_float_str(None) is None
     assert parse_optional_float_str("  ") is None
     assert parse_optional_float_str("3.5") == 3.5
     assert parse_float_str(3) == 3.0
-    for bad_float in ("", "  ", True, None):
-        with pytest.raises(ValueError, match="Invalid float value"):
+    for bad_float in ("", "  ", True, None, "PRIVATEFLOAT", "1_0.5"):
+        with pytest.raises(ValueError, match="Invalid float value") as flt_exc:
             parse_float_str(bad_float)
+        assert "PRIVATEFLOAT" not in str(flt_exc.value)
     for non_finite in ("nan", "inf", 10**400):
         with pytest.raises(ValueError, match="Non-finite"):
             parse_float_str(non_finite)
 
-    # Datetime parsing
+
+def test_datetime_xxe_and_xpath_helpers() -> None:
+    """Verify locale-independent datetime parsing, XXE/method checks, and XPath."""
+    # Datetime parsing (locale-independent AM/PM, 24h US, and ISO)
     dt = datetime(2024, 10, 31, 7, 0, 0)
     assert parse_datetime_str(dt) == dt
     assert parse_datetime_str("10/31/2024 7:00:00 AM") == dt
+    assert parse_datetime_str("10/31/2024 12:00:00 AM") == datetime(2024, 10, 31, 0, 0)
+    assert parse_datetime_str("10/31/2024 12:30:00 PM") == datetime(
+        2024, 10, 31, 12, 30
+    )
+    assert parse_datetime_str("10/31/2024 1:15:00 PM") == datetime(2024, 10, 31, 13, 15)
+    assert parse_datetime_str("10/31/2024 14:30:00") == datetime(2024, 10, 31, 14, 30)
     assert parse_datetime_str("2024-10-31T07:00:00") == dt
     assert parse_optional_datetime_str(None) is None
     assert parse_optional_datetime_str("  ") is None
@@ -344,6 +388,14 @@ def test_parsing_edge_cases_and_xxe_hardening() -> None:
         "20241031",
         "2024-W01-1",
         "2024-10-31T99:99:99",
+        "10/31/2024 0:00:00 AM",
+        "10/31/2024 13:00:00 PM",
+        "02/30/2024 7:00:00 AM",
+        "10/31/2024\n7:00:00 AM",
+        (
+            "\u0661\u0660/\u0663\u0661/\u0662\u0660\u0662\u0664 "
+            "\u0667:\u0660\u0660:\u0660\u0660 AM"
+        ),
         "not-a-date",
         123,
         None,
@@ -358,7 +410,7 @@ def test_parsing_edge_cases_and_xxe_hardening() -> None:
         with pytest.raises(ValueError, match="Timezone-aware"):
             parse_datetime_str(aware_dt)
 
-    # DOCTYPE / XXE declarations are rejected outright per SOAP 1.1
+    # DOCTYPE / XXE declarations and invalid SOAP method names are rejected
     xxe_xml = (
         b'<!DOCTYPE foo [<!ENTITY secret "EXPANDED">]>'
         b"<Root><Item>&secret;</Item></Root>"
@@ -366,8 +418,10 @@ def test_parsing_edge_cases_and_xxe_hardening() -> None:
     with pytest.raises(ValueError, match="DOCTYPE"):
         parse_xml_bytes(xxe_xml)
 
+    envelope_bytes = read_file("s1100.xml").encode()
+    with pytest.raises(ValueError, match="Invalid SOAP method name"):
+        parse_soap_envelope(envelope_bytes, expected_method="s1100/..")
+
     # XPath helpers handle missing / non-list results safely
     root = parse_xml_bytes(b"<Root><Item>ok</Item></Root>")
-    assert xpath_attr(root, etree.XPath("//Missing/@ID")) == ""
-    assert xpath_element(root, etree.XPath("//Missing")) is None
     assert xpath_elements(root, etree.XPath("count(//Item)")) == []
