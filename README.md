@@ -90,6 +90,7 @@ HcbSoapClient(
     session: aiohttp.ClientSession | None = None,
     *,
     allow_custom_endpoint: bool = False,
+    timeout: aiohttp.ClientTimeout = DEFAULT_TIMEOUT,
 )
 ```
 
@@ -97,17 +98,24 @@ HcbSoapClient(
 - `session`: Optional aiohttp session to reuse
 - `allow_custom_endpoint`: Set to `True` only for an explicitly trusted alternate
   endpoint. Existing callers using an alternate endpoint must add this argument.
-  All endpoints require HTTPS and reject embedded credentials, queries, and
-  fragments. The SDK supplies no HTTP `Host` override; aiohttp derives it from
-  the selected endpoint.
+  All endpoints require HTTPS and reject embedded credentials, queries,
+  fragments, control characters, backslashes, and whitespace. The SDK supplies
+  no HTTP `Host` override; aiohttp derives it from the selected endpoint.
+- `timeout`: Optional `aiohttp.ClientTimeout` applied to requests (defaults to
+  30s total, 10s connect, 15s socket read).
 
 ### Privacy and transport behavior
 
 Requests never follow HTTP redirects. Redirects and HTTP errors raise `HcbApiError`
-with the status code but no response body or destination URL. Malformed API
-responses also raise `HcbApiError` without including rejected input. Low-level
-model constructors and `from_text()` methods retain their normal validation
-exceptions; use the client's API methods when handling remote responses.
+with the status code but no response body or destination URL. Network and timeout
+failures raise `HcbConnectionError`, SOAP faults and non-zero API status codes
+raise `HcbStatusError` (with `api_status_code` when present), and malformed API
+responses raise `HcbParseError` without including rejected input. All three
+inherit from `HcbApiError`. Owned sessions use `aiohttp.DummyCookieJar()` to
+avoid persisting cookies across requests. Low-level model constructors and
+`from_text()`/`from_bytes()` methods retain `ValueError`/`ValidationError`
+exceptions while still enforcing size, DTD, fault, and non-zero status checks;
+use the client's API methods when handling remote responses.
 
 Credentials are sent to the selected endpoint in the login XML body. Use the
 default endpoint unless you intentionally trust an alternate service with those
@@ -130,6 +138,10 @@ requirements file. The SDK's minimum versions are not a deployment lock.
 
 #### Methods
 
+##### `close() -> None`
+
+Close an owned HTTP session (no-op when using an externally provided session).
+
 ##### `get_school_id(school_code: str) -> str`
 
 Look up the school ID from a school code.
@@ -141,6 +153,13 @@ Authenticate and retrieve account information including students and time of day
 ##### `get_stop_info(school_id: str, parent_id: str, student_id: str, time_of_day_id: str) -> StopResponse`
 
 Get bus stop information and current vehicle location for a student.
+
+### Exceptions
+
+- `HcbApiError`: Base exception (`status_code: int | None`, `api_status_code: str | None`)
+- `HcbConnectionError(HcbApiError)`: Network, TLS, or timeout failures
+- `HcbStatusError(HcbApiError)`: SOAP faults or non-zero API `<Status Code>`
+- `HcbParseError(HcbApiError)`: Malformed XML, missing `<Status>`, or validation errors
 
 ### Response Models
 
@@ -158,21 +177,48 @@ All response models are Pydantic `BaseModel` instances.
 - `first_name: str`
 - `last_name: str`
 
+#### `TimeOfDay`
+
+- `id: str`
+- `name: str`
+- `begin_time: time`
+- `end_time: time`
+
 #### `StopResponse`
 
 - `vehicle_location: VehicleLocation | None`
 - `student_stops: list[StudentStop]`
+
+#### `StudentStop`
+
+- `name: str`
+- `latitude: float`
+- `longitude: float`
+- `start_time: time`
+- `stop_type: str`
+- `substitute_vehicle_name: str`
+- `vehicle_name: str`
+- `stop_id: str`
+- `arrival_time: time`
+- `time_of_day_id: str`
+- `vehicle_id: str`
+- `esn: str`
+- `tier_start_time: time`
+- `bus_visibility_start_offset: int`
 
 #### `VehicleLocation`
 
 - `name: str` - Vehicle/bus name
 - `latitude: float`
 - `longitude: float`
-- `log_time: datetime`
-- `speed: int`
-- `heading: str`
-- `address: str`
+- `log_time: datetime | None`
 - `ignition: bool`
+- `latent: bool`
+- `time_zone_offset: int`
+- `heading: str`
+- `speed: int`
+- `address: str`
+- `message_code: int`
 - `display_on_map: bool`
 
 ## Development
@@ -189,10 +235,11 @@ pip install -e ".[dev,test]"
 pytest
 ```
 
-### Run linter
+### Run linter and type checker
 
 ```bash
 ruff check .
+mypy
 ```
 
 ## License

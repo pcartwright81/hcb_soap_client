@@ -136,18 +136,24 @@ def test_stop_response_from_dict_pm() -> None:
 
 
 def test_vehicle_location_empty_attrs_and_roundtrip() -> None:
-    """Empty numeric attributes default to 0 and bool/datetime round-trips cleanly."""
+    """Empty/blank attributes default cleanly and bool/datetime round-trips work."""
     xml = (
-        '<Root><VehicleLocation Name="20-05" Latitude="" Longitude="" '
-        'LogTime="10/31/2024 7:00:00 AM" Ignition="Y" Latent="Yes" '
-        'TimeZoneOffset="" Heading="N" Speed="" Address="Main St" '
-        'MessageCode="" DisplayOnMap="Y" /></Root>'
+        '<Root><VehicleLocation Name="20-05" Latitude="  " Longitude="" '
+        'LogTime="" Ignition="Y" Latent="Yes" '
+        'TimeZoneOffset=" " Heading="N" Speed="" Address="Main St" '
+        'MessageCode="" DisplayOnMap="true" />'
+        '<StudentStop Name="Stop 1" Latitude="" Longitude="" '
+        'StartTime="" ArrivalTime="07:00:00.500" TierStartTime="06:30" '
+        'StopType="Stop" SubstituteVehicleName="20-99" VehicleName="20-05" '
+        'StopId="1" TimeOfDayId="AM" VehicleId="V1" Esn="E1" '
+        'BusVisibilityStartOffset=" " /></Root>'
     )
     stop_response = StopResponse.from_text(xml)
     assert stop_response.vehicle_location is not None
     loc = stop_response.vehicle_location
     assert loc.latitude == 0.0
     assert loc.longitude == 0.0
+    assert loc.log_time is None
     assert loc.time_zone_offset == 0
     assert loc.speed == 0
     assert loc.message_code == 0
@@ -155,13 +161,20 @@ def test_vehicle_location_empty_attrs_and_roundtrip() -> None:
     assert loc.latent is True
     assert loc.display_on_map is True
 
-    # Round-trip through model_dump() must preserve booleans and datetime
+    assert len(stop_response.student_stops) == 1
+    assert stop_response.student_stops[0].start_time == time(0, 0, 0)
+    assert stop_response.student_stops[0].arrival_time == time(7, 0, 0, 500000)
+    assert stop_response.student_stops[0].tier_start_time == time(6, 30, 0)
+    assert stop_response.student_stops[0].bus_visibility_start_offset == 0
+
+    # Round-trip through model_dump() must preserve booleans and optional datetime
     from hcb_soap_client import VehicleLocation  # noqa: PLC0415
 
     restored = VehicleLocation.model_validate(loc.model_dump())
     assert restored == loc
     assert restored.ignition is True
     assert restored.display_on_map is True
+    assert restored.log_time is None
 
 
 def test_stop_response_redacts_pii_in_repr() -> None:
@@ -172,42 +185,103 @@ def test_stop_response_redacts_pii_in_repr() -> None:
     assert "34.7902536" not in rendered
     assert "-86.782654999999991" not in rendered
     assert "275FD0B6-3836-4FAE-A185-14C0C1ED861D" not in rendered
+    assert "20-05" not in rendered
+
+
+def test_stop_response_rejects_out_of_range_coordinates() -> None:
+    """Latitude and longitude outside WGS84 bounds fail validation."""
+    import pytest  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="latitude"):
+        StopResponse.from_text(
+            '<Root><VehicleLocation Latitude="95.0" Longitude="0" /></Root>'
+        )
+    with pytest.raises(ValueError, match="longitude"):
+        StopResponse.from_text(
+            '<Root><StudentStop Latitude="0" Longitude="-190.0" /></Root>'
+        )
 
 
 def test_parsing_edge_cases_and_xxe_hardening() -> None:
-    """Verify time, float, XML entity hardening, and XPath helpers."""
+    """Verify time, bool, numeric, datetime, XML DTD hardening, and XPath helpers."""
     import pytest  # noqa: PLC0415
     from lxml import etree  # noqa: PLC0415
 
     from hcb_soap_client._parsing import (  # noqa: PLC0415
+        parse_datetime_str,
         parse_float_str,
         parse_int_str,
+        parse_optional_datetime_str,
         parse_time_str,
         parse_xml_bytes,
+        parse_yn_bool,
         xpath_attr,
         xpath_element,
         xpath_elements,
     )
 
+    # Time parsing
+    assert parse_time_str(time(7, 30, 0)) == time(7, 30, 0)
     assert parse_time_str("07:30") == time(7, 30, 0)
-    with pytest.raises(ValueError, match="Invalid time format"):
-        parse_time_str("12")
+    assert parse_time_str("07:30:15.250") == time(7, 30, 15, 250000)
+    assert parse_time_str("   ") == time(0, 0, 0)
+    for bad_time in ("12", "99:99", "07:30:00+02:00", 123, datetime(2024, 1, 1)):
+        with pytest.raises(ValueError, match="Invalid time format"):
+            parse_time_str(bad_time)
 
+    # Boolean parsing
+    assert parse_yn_bool(True) is True  # noqa: FBT003
+    assert parse_yn_bool("Y") is True
+    assert parse_yn_bool("yes") is True
+    assert parse_yn_bool("1") is True
+    assert parse_yn_bool("N") is False
+    assert parse_yn_bool("false") is False
+    assert parse_yn_bool("") is False
+    for bad_bool in ("YELLOW", "maybe", 1, None):
+        with pytest.raises(ValueError, match="Invalid boolean value"):
+            parse_yn_bool(bad_bool)
+
+    # Numeric parsing
     assert parse_int_str("") == 0
+    assert parse_int_str("  ") == 0
+    assert parse_int_str(42) == 42
+    for bad_int in (True, None, 3.14):
+        with pytest.raises(ValueError, match="Invalid integer value"):
+            parse_int_str(bad_int)
+
+    assert parse_float_str("") == 0.0
+    assert parse_float_str("  ") == 0.0
+    assert parse_float_str(3) == 3.0
+    for bad_float in (True, None):
+        with pytest.raises(ValueError, match="Invalid float value"):
+            parse_float_str(bad_float)
     with pytest.raises(ValueError, match="Non-finite"):
         parse_float_str("nan")
     with pytest.raises(ValueError, match="Non-finite"):
         parse_float_str("inf")
 
-    # Entity expansion is disabled
+    # Datetime parsing
+    dt = datetime(2024, 10, 31, 7, 0, 0)
+    assert parse_datetime_str(dt) == dt
+    assert parse_datetime_str("10/31/2024 7:00:00 AM") == dt
+    assert parse_datetime_str("2024-10-31T07:00:00") == dt
+    assert parse_optional_datetime_str(None) is None
+    assert parse_optional_datetime_str("  ") is None
+    assert parse_optional_datetime_str("2024-10-31 07:00:00") == dt
+    for bad_dt in ("", "1", "x" * 100, "not-a-date", 123, None):
+        with pytest.raises(ValueError, match="Invalid datetime format"):
+            parse_datetime_str(bad_dt)
+
+    # DOCTYPE / XXE declarations are rejected outright per SOAP 1.1
     xxe_xml = (
         b'<!DOCTYPE foo [<!ENTITY secret "EXPANDED">]>'
         b"<Root><Item>&secret;</Item></Root>"
     )
-    root = parse_xml_bytes(xxe_xml)
-    assert root[0].text != "EXPANDED"
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        parse_xml_bytes(xxe_xml)
 
     # XPath helpers handle missing / non-list results safely
+    root = parse_xml_bytes(b"<Root><Item>ok</Item></Root>")
     assert xpath_attr(root, etree.XPath("//Missing/@ID")) == ""
     assert xpath_element(root, etree.XPath("//Missing")) is None
     assert xpath_elements(root, etree.XPath("count(//Item)")) == []

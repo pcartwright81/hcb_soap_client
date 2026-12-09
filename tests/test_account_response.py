@@ -2,6 +2,9 @@
 
 from datetime import time
 
+import pytest
+
+from hcb_soap_client._parsing import MAX_RESPONSE_BYTES
 from hcb_soap_client.account_response import AccountResponse, Student, TimeOfDay
 from tests import read_file
 
@@ -53,3 +56,18 @@ def test_account_response_redacts_pii_in_repr() -> None:
     assert "Test1" not in rendered
     assert "Student1" not in rendered
     assert "DC90F9C55C6142519C9CC9EFA1847922" not in rendered
+
+
+def test_account_response_rejects_fault_nonzero_status_oversized_and_empty_id() -> None:
+    """Model deserialization enforces size, fault, status, and required account ID."""
+    with pytest.raises(ValueError, match="Fault"):
+        AccountResponse.from_text("<Envelope><Body><Fault /></Body></Envelope>")
+
+    with pytest.raises(ValueError, match="non-success status"):
+        AccountResponse.from_text('<SynoviaApi><Status Code="1" /></SynoviaApi>')
+
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        AccountResponse.from_bytes(b"x" * (MAX_RESPONSE_BYTES + 1))
+
+    with pytest.raises(ValueError, match="account_id"):
+        AccountResponse.from_text('<Root><Account ID="" /></Root>')
