@@ -90,6 +90,7 @@ HcbSoapClient(
     session: aiohttp.ClientSession | None = None,
     *,
     allow_custom_endpoint: bool = False,
+    allow_private_endpoints: bool = False,
     timeout: aiohttp.ClientTimeout = DEFAULT_TIMEOUT,
 )
 ```
@@ -99,34 +100,39 @@ HcbSoapClient(
 - `allow_custom_endpoint`: Set to `True` only for an explicitly trusted alternate
   endpoint. Existing callers using an alternate endpoint must add this argument.
   All endpoints require HTTPS and reject embedded credentials, queries,
-  fragments, control characters, backslashes, and whitespace. The SDK supplies
-  no HTTP `Host` override; aiohttp derives it from the selected endpoint.
+  fragments, empty ports, port `0`, dot-segments, control/format characters,
+  backslashes, and whitespace. The SDK supplies no HTTP `Host` override; aiohttp
+  derives it from the selected endpoint.
+- `allow_private_endpoints`: Set to `True` (alongside `allow_custom_endpoint=True`)
+  only when intentionally targeting loopback, link-local, or private-network hosts.
 - `timeout`: Optional `aiohttp.ClientTimeout` applied to requests (defaults to
   30s total, 10s connect, 15s socket read).
 
 ### Privacy and transport behavior
 
-Requests never follow HTTP redirects. Redirects and HTTP errors raise `HcbApiError`
-with the status code but no response body or destination URL. Network and timeout
-failures raise `HcbConnectionError`, SOAP faults and non-zero API status codes
-raise `HcbStatusError` (with `api_status_code` when present), and malformed API
-responses raise `HcbParseError` without including rejected input. All three
-inherit from `HcbApiError`. Owned sessions use `aiohttp.DummyCookieJar()` to
-avoid persisting cookies across requests. Low-level model constructors and
-`from_text()`/`from_bytes()` methods retain `ValueError`/`ValidationError`
-exceptions while still enforcing size, DTD, fault, and non-zero status checks;
-use the client's API methods when handling remote responses.
+Requests never follow HTTP redirects. Redirects and non-2xx HTTP responses raise
+`HcbHttpError` with the status code but no response body or destination URL.
+Responses exceeding `MAX_RESPONSE_BYTES` (both compressed and decompressed) raise
+`HcbResponseTooLargeError`. Network and timeout failures raise `HcbConnectionError`,
+SOAP faults and non-zero API status codes raise `HcbStatusError` (with a sanitized
+`api_status_code` when present), and malformed API responses raise `HcbParseError`
+without including rejected input. All five inherit from `HcbApiError`. Owned sessions
+use `aiohttp.DummyCookieJar()` to avoid persisting cookies across requests and fail
+fast with `RuntimeError` if reused after `close()`. Low-level model constructors and
+`from_text()`/`from_bytes()` methods retain `ValueError`/`ValidationError` exceptions
+while still enforcing size, DTD, SOAP envelope, fault, and status checks; use the
+client's API methods when handling remote responses.
 
 Credentials are sent to the selected endpoint in the login XML body. Use the
 default endpoint unless you intentionally trust an alternate service with those
 credentials. A caller-provided session must preserve TLS verification; avoid
 request tracing or error reporting that captures payloads or local variables.
 
-Response models contain names, identifiers, stop addresses, and precise locations.
-Do not log model representations, dumps, raw XML, or validation errors. The models
-retain a hidden vehicle's position for callers to interpret; check
-`display_on_map` before displaying or forwarding it. A visible marker alone does
-not establish GPS freshness or confirm that a child is on the bus.
+Response models are immutable (`frozen=True`) and contain names, identifiers, stop
+addresses, and precise locations. Do not log model representations, dumps, raw XML,
+or validation errors. The models retain a hidden vehicle's position for callers to
+interpret; check `display_on_map` before displaying or forwarding it. A visible
+marker alone does not establish GPS freshness or confirm that a child is on the bus.
 
 Deploy applications with reviewed, patched dependencies and a hash-locked
 requirements file. The SDK's minimum versions are not a deployment lock.
@@ -134,6 +140,7 @@ requirements file. The SDK's minimum versions are not a deployment lock.
 #### Class Attributes
 
 - `AM_ID`: Time of day ID for morning routes
+- `MID_ID`: Time of day ID for midday routes
 - `PM_ID`: Time of day ID for afternoon routes
 
 #### Methods
@@ -158,18 +165,21 @@ Get bus stop information and current vehicle location for a student.
 
 - `HcbApiError`: Base exception (`status_code: int | None`, `api_status_code: str | None`)
 - `HcbConnectionError(HcbApiError)`: Network, TLS, or timeout failures
+- `HcbHttpError(HcbApiError)`: Non-2xx HTTP responses or redirects
+- `HcbResponseTooLargeError(HcbApiError)`: Compressed or decompressed response exceeded `MAX_RESPONSE_BYTES`
 - `HcbStatusError(HcbApiError)`: SOAP faults or non-zero API `<Status Code>`
-- `HcbParseError(HcbApiError)`: Malformed XML, missing `<Status>`, or validation errors
+- `HcbParseError(HcbApiError)`: Malformed XML, unsupported/corrupt encoding, missing `<Status>`, or validation errors
 
 ### Response Models
 
-All response models are Pydantic `BaseModel` instances.
+All response models are immutable Pydantic `BaseModel` instances (`frozen=True`, `extra="forbid"`).
 
 #### `AccountResponse`
 
 - `account_id: str`
 - `students: list[Student]`
 - `times: list[TimeOfDay]`
+- `get_time_of_day(name: str) -> TimeOfDay | None`
 
 #### `Student`
 
@@ -181,8 +191,8 @@ All response models are Pydantic `BaseModel` instances.
 
 - `id: str`
 - `name: str`
-- `begin_time: time`
-- `end_time: time`
+- `begin_time: time | None`
+- `end_time: time | None`
 
 #### `StopResponse`
 
@@ -192,25 +202,25 @@ All response models are Pydantic `BaseModel` instances.
 #### `StudentStop`
 
 - `name: str`
-- `latitude: float`
-- `longitude: float`
-- `start_time: time`
+- `latitude: float | None`
+- `longitude: float | None`
+- `start_time: time | None`
 - `stop_type: str`
 - `substitute_vehicle_name: str`
 - `vehicle_name: str`
 - `stop_id: str`
-- `arrival_time: time`
+- `arrival_time: time | None`
 - `time_of_day_id: str`
 - `vehicle_id: str`
 - `esn: str`
-- `tier_start_time: time`
+- `tier_start_time: time | None`
 - `bus_visibility_start_offset: int`
 
 #### `VehicleLocation`
 
 - `name: str` - Vehicle/bus name
-- `latitude: float`
-- `longitude: float`
+- `latitude: float | None`
+- `longitude: float | None`
 - `log_time: datetime | None`
 - `ignition: bool`
 - `latent: bool`

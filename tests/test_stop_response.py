@@ -1,13 +1,33 @@
 """Test the stop response."""
 
-from datetime import datetime, time
+from __future__ import annotations
 
-from hcb_soap_client.stop_response import StopResponse
+import logging
+from datetime import UTC, datetime, time
+
+import pytest
+from lxml import etree
+
+from hcb_soap_client import StopResponse, VehicleLocation
+from hcb_soap_client._parsing import (
+    parse_datetime_str,
+    parse_float_str,
+    parse_int_str,
+    parse_optional_datetime_str,
+    parse_optional_float_str,
+    parse_optional_time_str,
+    parse_time_str,
+    parse_xml_bytes,
+    parse_yn_bool,
+    xpath_attr,
+    xpath_element,
+    xpath_elements,
+)
 from tests import read_file
 
 
 def test_stop_response_from_dict_am() -> None:
-    """Test the from text."""
+    """Test parsing AM stop response."""
     response_text = read_file("s1158_AM.xml")
 
     stop_response = StopResponse.from_text(response_text)
@@ -19,7 +39,7 @@ def test_stop_response_from_dict_am() -> None:
     assert not stop_response.vehicle_location.ignition
     assert not stop_response.vehicle_location.latent
     assert stop_response.vehicle_location.time_zone_offset == -1
-    assert stop_response.vehicle_location.heading == "E "
+    assert stop_response.vehicle_location.heading == "E"
     assert stop_response.vehicle_location.speed == 35
     assert stop_response.vehicle_location.address == "Endeavor Elementary School"
     assert stop_response.vehicle_location.message_code == 2
@@ -72,7 +92,7 @@ def test_stop_response_from_dict_am() -> None:
 
 
 def test_stop_response_from_dict_pm() -> None:
-    """Test the from text."""
+    """Test parsing PM stop response."""
     response_text = read_file("s1158_PM.xml")
     stop_response = StopResponse.from_text(response_text)
     assert stop_response.vehicle_location is not None
@@ -83,7 +103,7 @@ def test_stop_response_from_dict_pm() -> None:
     assert not stop_response.vehicle_location.ignition
     assert not stop_response.vehicle_location.latent
     assert stop_response.vehicle_location.time_zone_offset == -1
-    assert stop_response.vehicle_location.heading == "E "
+    assert stop_response.vehicle_location.heading == "E"
     assert stop_response.vehicle_location.speed == 35
     assert stop_response.vehicle_location.address == "Endeavor Elementary School"
     assert stop_response.vehicle_location.message_code == 2
@@ -136,25 +156,29 @@ def test_stop_response_from_dict_pm() -> None:
 
 
 def test_vehicle_location_empty_attrs_and_roundtrip() -> None:
-    """Empty/blank attributes default cleanly and bool/datetime round-trips work."""
+    """Empty/blank attributes become None for coords/times and round-trip cleanly."""
     xml = (
-        '<Root><VehicleLocation Name="20-05" Latitude="  " Longitude="" '
+        '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+        "<GetStudentStopsAndScans><GetStudentStops>"
+        '<VehicleLocation Name="20-05" Latitude="  " Longitude="" '
         'LogTime="" Ignition="Y" Latent="Yes" '
-        'TimeZoneOffset=" " Heading="N" Speed="" Address="Main St" '
+        'TimeZoneOffset=" " Heading=" N " Speed="" Address="Main St" '
         'MessageCode="" DisplayOnMap="true" />'
-        '<StudentStop Name="Stop 1" Latitude="" Longitude="" '
+        '<StudentStops><StudentStop Name="Stop 1" Latitude="" Longitude="" '
         'StartTime="" ArrivalTime="07:00:00.500" TierStartTime="06:30" '
         'StopType="Stop" SubstituteVehicleName="20-99" VehicleName="20-05" '
         'StopId="1" TimeOfDayId="AM" VehicleId="V1" Esn="E1" '
-        'BusVisibilityStartOffset=" " /></Root>'
+        'BusVisibilityStartOffset=" " /></StudentStops>'
+        "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
     )
     stop_response = StopResponse.from_text(xml)
     assert stop_response.vehicle_location is not None
     loc = stop_response.vehicle_location
-    assert loc.latitude == 0.0
-    assert loc.longitude == 0.0
+    assert loc.latitude is None
+    assert loc.longitude is None
     assert loc.log_time is None
     assert loc.time_zone_offset == 0
+    assert loc.heading == "N"
     assert loc.speed == 0
     assert loc.message_code == 0
     assert loc.ignition is True
@@ -162,19 +186,51 @@ def test_vehicle_location_empty_attrs_and_roundtrip() -> None:
     assert loc.display_on_map is True
 
     assert len(stop_response.student_stops) == 1
-    assert stop_response.student_stops[0].start_time == time(0, 0, 0)
+    assert stop_response.student_stops[0].latitude is None
+    assert stop_response.student_stops[0].longitude is None
+    assert stop_response.student_stops[0].start_time is None
     assert stop_response.student_stops[0].arrival_time == time(7, 0, 0, 500000)
     assert stop_response.student_stops[0].tier_start_time == time(6, 30, 0)
     assert stop_response.student_stops[0].bus_visibility_start_offset == 0
 
-    # Round-trip through model_dump() must preserve booleans and optional datetime
-    from hcb_soap_client import VehicleLocation  # noqa: PLC0415
-
+    # Round-trip through model_dump() must preserve booleans and optional fields
     restored = VehicleLocation.model_validate(loc.model_dump())
     assert restored == loc
     assert restored.ignition is True
     assert restored.display_on_map is True
     assert restored.log_time is None
+    assert restored.latitude is None
+
+
+def test_stop_response_missing_container_and_multiple_vehicles(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Missing GetStudentStops raises ValueError; multiple VehicleLocations warn."""
+    with pytest.raises(ValueError, match="Missing GetStudentStops"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" /></SynoviaApi>'
+        )
+
+    xml_empty = (
+        '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+        "<GetStudentStopsAndScans><GetStudentStops /></GetStudentStopsAndScans>"
+        "</SynoviaApi>"
+    )
+    empty = StopResponse.from_text(xml_empty)
+    assert empty.vehicle_location is None
+    assert empty.student_stops == []
+
+    xml_multi = (
+        '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+        "<GetStudentStopsAndScans><GetStudentStops>"
+        '<VehicleLocation Name="V1" /><VehicleLocation Name="V2" />'
+        "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
+    )
+    with caplog.at_level(logging.WARNING):
+        multi = StopResponse.from_text(xml_multi)
+    assert multi.vehicle_location is not None
+    assert multi.vehicle_location.name == "V1"
+    assert "Multiple VehicleLocation" in caplog.text
 
 
 def test_stop_response_redacts_pii_in_repr() -> None:
@@ -188,44 +244,57 @@ def test_stop_response_redacts_pii_in_repr() -> None:
     assert "20-05" not in rendered
 
 
-def test_stop_response_rejects_out_of_range_coordinates() -> None:
-    """Latitude and longitude outside WGS84 bounds fail validation."""
-    import pytest  # noqa: PLC0415
-
+def test_stop_response_rejects_out_of_range_values() -> None:
+    """Out-of-range coordinates, speed, and timezone offset fail validation."""
     with pytest.raises(ValueError, match="latitude"):
         StopResponse.from_text(
-            '<Root><VehicleLocation Latitude="95.0" Longitude="0" /></Root>'
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops>"
+            '<VehicleLocation Latitude="95.0" Longitude="0" />'
+            "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
         )
     with pytest.raises(ValueError, match="longitude"):
         StopResponse.from_text(
-            '<Root><StudentStop Latitude="0" Longitude="-190.0" /></Root>'
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops><StudentStops>"
+            '<StudentStop Latitude="0" Longitude="-190.0" />'
+            "</StudentStops></GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
+        )
+    with pytest.raises(ValueError, match="speed"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops>"
+            '<VehicleLocation Speed="-5" />'
+            "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
+        )
+    with pytest.raises(ValueError, match="time_zone_offset"):
+        StopResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            "<GetStudentStopsAndScans><GetStudentStops>"
+            '<VehicleLocation TimeZoneOffset="20" />'
+            "</GetStudentStops></GetStudentStopsAndScans></SynoviaApi>"
         )
 
 
 def test_parsing_edge_cases_and_xxe_hardening() -> None:
     """Verify time, bool, numeric, datetime, XML DTD hardening, and XPath helpers."""
-    import pytest  # noqa: PLC0415
-    from lxml import etree  # noqa: PLC0415
-
-    from hcb_soap_client._parsing import (  # noqa: PLC0415
-        parse_datetime_str,
-        parse_float_str,
-        parse_int_str,
-        parse_optional_datetime_str,
-        parse_time_str,
-        parse_xml_bytes,
-        parse_yn_bool,
-        xpath_attr,
-        xpath_element,
-        xpath_elements,
-    )
-
     # Time parsing
     assert parse_time_str(time(7, 30, 0)) == time(7, 30, 0)
     assert parse_time_str("07:30") == time(7, 30, 0)
     assert parse_time_str("07:30:15.250") == time(7, 30, 15, 250000)
-    assert parse_time_str("   ") == time(0, 0, 0)
-    for bad_time in ("12", "99:99", "07:30:00+02:00", 123, datetime(2024, 1, 1)):
+    assert parse_optional_time_str(None) is None
+    assert parse_optional_time_str("   ") is None
+    assert parse_optional_time_str("07:30") == time(7, 30, 0)
+    for bad_time in (
+        "",
+        "   ",
+        "12",
+        "99:99",
+        "07:30:00+02:00",
+        time(7, 30, tzinfo=UTC),
+        123,
+        datetime(2024, 1, 1),
+    ):
         with pytest.raises(ValueError, match="Invalid time format"):
             parse_time_str(bad_time)
 
@@ -249,16 +318,16 @@ def test_parsing_edge_cases_and_xxe_hardening() -> None:
         with pytest.raises(ValueError, match="Invalid integer value"):
             parse_int_str(bad_int)
 
-    assert parse_float_str("") == 0.0
-    assert parse_float_str("  ") == 0.0
+    assert parse_optional_float_str(None) is None
+    assert parse_optional_float_str("  ") is None
+    assert parse_optional_float_str("3.5") == 3.5
     assert parse_float_str(3) == 3.0
-    for bad_float in (True, None):
+    for bad_float in ("", "  ", True, None):
         with pytest.raises(ValueError, match="Invalid float value"):
             parse_float_str(bad_float)
-    with pytest.raises(ValueError, match="Non-finite"):
-        parse_float_str("nan")
-    with pytest.raises(ValueError, match="Non-finite"):
-        parse_float_str("inf")
+    for non_finite in ("nan", "inf", 10**400):
+        with pytest.raises(ValueError, match="Non-finite"):
+            parse_float_str(non_finite)
 
     # Datetime parsing
     dt = datetime(2024, 10, 31, 7, 0, 0)
@@ -268,9 +337,26 @@ def test_parsing_edge_cases_and_xxe_hardening() -> None:
     assert parse_optional_datetime_str(None) is None
     assert parse_optional_datetime_str("  ") is None
     assert parse_optional_datetime_str("2024-10-31 07:00:00") == dt
-    for bad_dt in ("", "1", "x" * 100, "not-a-date", 123, None):
+    for bad_dt in (
+        "",
+        "1",
+        "x" * 100,
+        "20241031",
+        "2024-W01-1",
+        "2024-10-31T99:99:99",
+        "not-a-date",
+        123,
+        None,
+    ):
         with pytest.raises(ValueError, match="Invalid datetime format"):
             parse_datetime_str(bad_dt)
+    for aware_dt in (
+        datetime(2024, 10, 31, 7, 0, tzinfo=UTC),
+        "2024-10-31T07:00:00Z",
+        "2024-10-31T07:00:00+02:00",
+    ):
+        with pytest.raises(ValueError, match="Timezone-aware"):
+            parse_datetime_str(aware_dt)
 
     # DOCTYPE / XXE declarations are rejected outright per SOAP 1.1
     xxe_xml = (

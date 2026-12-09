@@ -4,7 +4,9 @@ from .account_response import AccountResponse, Student, TimeOfDay
 from .hcb_soap_client import (
     HcbApiError,
     HcbConnectionError,
+    HcbHttpError,
     HcbParseError,
+    HcbResponseTooLargeError,
     HcbSoapClient,
     HcbStatusError,
 )
@@ -14,7 +16,9 @@ __all__ = [
     "AccountResponse",
     "HcbApiError",
     "HcbConnectionError",
+    "HcbHttpError",
     "HcbParseError",
+    "HcbResponseTooLargeError",
     "HcbSoapClient",
     "HcbStatusError",
     "StopResponse",

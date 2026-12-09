@@ -1,8 +1,11 @@
 """Test the account response."""
 
+from __future__ import annotations
+
 from datetime import time
 
 import pytest
+from pydantic import ValidationError
 
 from hcb_soap_client._parsing import MAX_RESPONSE_BYTES
 from hcb_soap_client.account_response import AccountResponse, Student, TimeOfDay
@@ -10,7 +13,7 @@ from tests import read_file
 
 
 def test_account_response_from_dict() -> None:
-    """Test the from text."""
+    """Test parsing s1157.xml and looking up TimeOfDay entries."""
     response_text = read_file("s1157.xml")
     account_response = AccountResponse.from_text(response_text)
     assert account_response.account_id == "55503A65D2F448AC8DB5F8181B305281"
@@ -47,6 +50,15 @@ def test_account_response_from_dict() -> None:
         end_time=time(hour=23, minute=59, second=59),
     )
 
+    assert account_response.get_time_of_day("AM") == account_response.times[0]
+    assert account_response.get_time_of_day("mid") == account_response.times[1]
+    assert (
+        account_response.get_time_of_day("LookupItem_RouteTimeOfDayType_PM")
+        == account_response.times[2]
+    )
+    assert account_response.get_time_of_day("   ") is None
+    assert account_response.get_time_of_day("UNKNOWN") is None
+
 
 def test_account_response_redacts_pii_in_repr() -> None:
     """Ensure sensitive account and student fields are excluded from repr()."""
@@ -58,16 +70,73 @@ def test_account_response_redacts_pii_in_repr() -> None:
     assert "DC90F9C55C6142519C9CC9EFA1847922" not in rendered
 
 
-def test_account_response_rejects_fault_nonzero_status_oversized_and_empty_id() -> None:
-    """Model deserialization enforces size, fault, status, and required account ID."""
+def test_account_response_immutable_and_forbids_extra() -> None:
+    """Response models are frozen and reject unexpected fields."""
+    account_response = AccountResponse.from_text(read_file("s1157.xml"))
+    with pytest.raises(ValidationError):
+        account_response.account_id = "changed"
+    with pytest.raises(ValidationError):
+        Student.model_validate(
+            {
+                "student_id": "1",
+                "first_name": "A",
+                "last_name": "B",
+                "extra_field": "nope",
+            }
+        )
+    with pytest.raises(ValidationError):
+        Student(student_id="   ", first_name="A", last_name="B")
+    with pytest.raises(ValidationError):
+        AccountResponse(account_id="   ", students=[], times=[])
+
+
+def test_account_response_from_text_handles_utf16_declaration_and_size() -> None:
+    """from_text strips non-UTF-8 XML declarations and enforces size before encoding."""
+    xml = (
+        '<?xml version="1.0" encoding="utf-16"?>'
+        '<SynoviaApi xmlns="Synovia.Api">'
+        '<Status Code="0" />'
+        '<ParentLogin><Account ID="ACC1" />'
+        '<LinkedStudents><Student EntityID="S1" FirstName="José" LastName="Gómez" />'
+        "</LinkedStudents><TimeOfDays /></ParentLogin></SynoviaApi>"
+    )
+    account = AccountResponse.from_text(xml)
+    assert account.account_id == "ACC1"
+    assert account.students[0].first_name == "José"
+
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        AccountResponse.from_text("x" * (MAX_RESPONSE_BYTES + 1))
+
+
+def test_account_response_rejects_invalid_envelopes() -> None:
+    """Model deserialization enforces size, fault, status, payload, and account ID."""
     with pytest.raises(ValueError, match="Fault"):
-        AccountResponse.from_text("<Envelope><Body><Fault /></Body></Envelope>")
+        AccountResponse.from_text(
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<s:Body><s:Fault /></s:Body></s:Envelope>"
+        )
 
     with pytest.raises(ValueError, match="non-success status"):
-        AccountResponse.from_text('<SynoviaApi><Status Code="1" /></SynoviaApi>')
+        AccountResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="1" /></SynoviaApi>'
+        )
+
+    with pytest.raises(ValueError, match="missing Status"):
+        AccountResponse.from_text('<SynoviaApi xmlns="Synovia.Api" />')
+
+    with pytest.raises(ValueError, match="Missing SynoviaApi"):
+        AccountResponse.from_text("<Root />")
+
+    with pytest.raises(ValueError, match="Missing ParentLogin"):
+        AccountResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" /></SynoviaApi>'
+        )
 
     with pytest.raises(ValueError, match="maximum allowed size"):
         AccountResponse.from_bytes(b"x" * (MAX_RESPONSE_BYTES + 1))
 
     with pytest.raises(ValueError, match="account_id"):
-        AccountResponse.from_text('<Root><Account ID="" /></Root>')
+        AccountResponse.from_text(
+            '<SynoviaApi xmlns="Synovia.Api"><Status Code="0" />'
+            '<ParentLogin><Account ID="" /></ParentLogin></SynoviaApi>'
+        )
