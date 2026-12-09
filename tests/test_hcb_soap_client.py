@@ -8,13 +8,21 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from aiohttp import web
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-from hcb_soap_client.hcb_soap_client import HcbApiError, HcbSoapClient
+from hcb_soap_client import (
+    HcbApiError,
+    HcbConnectionError,
+    HcbParseError,
+    HcbSoapClient,
+    HcbStatusError,
+)
+from hcb_soap_client.hcb_soap_client import DEFAULT_HEADERS, MAX_RESPONSE_BYTES
 from tests.test_data.const import (
     ACCOUNT_ID,
     PASSWORD,
@@ -34,7 +42,9 @@ def mock_session() -> MagicMock:
     session.closed = False
     response = session.post.return_value.__aenter__.return_value
     response.status = 200
-    response.content.read = AsyncMock(return_value=b"")
+    response.content_length = None
+    response.headers = {}
+    response.content.read = AsyncMock(side_effect=[b""])
     session.close = AsyncMock(return_value=None)
     return session
 
@@ -44,9 +54,9 @@ def mock_session_with_response(mock_session: MagicMock) -> MagicMock:
     """Create a mock session factory that sets response bytes."""
 
     def _set_response(filename: str) -> MagicMock:
-        mock_session.post.return_value.__aenter__.return_value.content.read = AsyncMock(
-            return_value=read_file(filename).encode()
-        )
+        payload = read_file(filename).encode()
+        response = mock_session.post.return_value.__aenter__.return_value
+        response.content.read = AsyncMock(side_effect=[payload, b""])
         return mock_session
 
     mock_session.set_response = _set_response
@@ -63,6 +73,9 @@ async def test_get_school_id(
     client = HcbSoapClient()
     response = await client.get_school_id(SCHOOL_CODE)
     assert response == SCHOOL_ID
+    assert isinstance(
+        mock_client.call_args.kwargs["cookie_jar"], aiohttp.DummyCookieJar
+    )
 
 
 @patch("hcb_soap_client.hcb_soap_client.aiohttp.ClientSession")
@@ -115,6 +128,13 @@ def test_init() -> None:
     assert client._owns_session is False
 
 
+def test_default_headers_immutable_and_utf8() -> None:
+    """DEFAULT_HEADERS is immutable and declares UTF-8 content-type."""
+    assert DEFAULT_HEADERS["content-type"] == "text/xml; charset=utf-8"
+    with pytest.raises(TypeError):
+        DEFAULT_HEADERS["x-test"] = "1"  # type: ignore[index]
+
+
 @patch("hcb_soap_client.hcb_soap_client.aiohttp.ClientSession")
 async def test_context_manager(mock_client: MagicMock) -> None:
     """Test the async context manager creates and closes session."""
@@ -126,6 +146,9 @@ async def test_context_manager(mock_client: MagicMock) -> None:
     async with HcbSoapClient() as client:
         assert client._session is mock_session
         mock_client.assert_called_once()
+        assert isinstance(
+            mock_client.call_args.kwargs["cookie_jar"], aiohttp.DummyCookieJar
+        )
 
     mock_session.close.assert_called_once()
     assert client._session is None
@@ -155,6 +178,16 @@ async def test_context_manager_with_provided_session() -> None:
 
     # Should not close provided session
     mock_session.close.assert_not_called()
+
+
+async def test_closed_session_raises_runtime_error() -> None:
+    """Using a client with a closed session fails fast with RuntimeError."""
+    closed_session = MagicMock()
+    closed_session.closed = True
+    client = HcbSoapClient(session=closed_session)
+
+    with pytest.raises(RuntimeError, match="closed"):
+        await client.get_school_id(SCHOOL_CODE)
 
 
 @patch("hcb_soap_client.hcb_soap_client.aiohttp.ClientSession")
@@ -189,13 +222,19 @@ async def test_api_error_handling(mock_client: MagicMock) -> None:
 
 
 def test_hcb_api_error() -> None:
-    """Test HcbApiError exception."""
-    error = HcbApiError("Test error", status_code=404)
+    """Test HcbApiError exception and subclasses."""
+    error = HcbApiError("Test error", status_code=404, api_status_code="2")
     assert str(error) == "Test error"
     assert error.status_code == 404
+    assert error.api_status_code == "2"
 
     error_no_status = HcbApiError("Another error")
     assert error_no_status.status_code is None
+    assert error_no_status.api_status_code is None
+
+    assert issubclass(HcbConnectionError, HcbApiError)
+    assert issubclass(HcbStatusError, HcbApiError)
+    assert issubclass(HcbParseError, HcbApiError)
 
 
 @pytest.mark.parametrize(
@@ -203,6 +242,7 @@ def test_hcb_api_error() -> None:
     [
         ("", False),
         ("", True),
+        (123, True),
         ("http://api.synovia.com/SynoviaApi.svc", False),
         ("http://test.invalid/api", True),
         ("https://test.invalid/api", False),
@@ -215,17 +255,26 @@ def test_hcb_api_error() -> None:
         ("https://api.synovia.com/SynoviaApi.svc#", True),
         ("https://api.synovia.com/SynoviaApi.svc\r\n", True),
         ("https://api.synovia.com/SynoviaApi.svc ", True),
+        ("\x00https://api.synovia.com/SynoviaApi.svc", False),
+        ("https://api.synovia.com/SynoviaApi.svc\x00", True),
+        ("https://api.synovia.com/SynoviaApi.svc\x0b", True),
+        ("https://api.synovia.com/SynoviaApi.svc\x7f", True),
+        ("https://api.synovia.com/SynoviaApi.svc\xa0", True),
+        ("https://api.synovia.com\\PRIVATE_VALUE/SynoviaApi.svc", True),
         ("https://api.synovia.com:PRIVATE_VALUE/SynoviaApi.svc", True),
         ("https://[PRIVATE_VALUE", True),
         ("https:///PRIVATE_VALUE", True),
     ],
 )
 def test_unsafe_endpoint_rejected_without_echoing_input(
-    url: str, *, allow_custom_endpoint: bool
+    url: object, *, allow_custom_endpoint: bool
 ) -> None:
     """Reject unsafe destinations without putting URL contents in exceptions."""
     with pytest.raises(ValueError, match="API endpoint") as exc_info:
-        HcbSoapClient(url, allow_custom_endpoint=allow_custom_endpoint)
+        HcbSoapClient(
+            url,  # type: ignore[arg-type]
+            allow_custom_endpoint=allow_custom_endpoint,
+        )
     assert "PRIVATE_VALUE" not in str(exc_info.value)
 
 
@@ -233,6 +282,17 @@ def test_explicit_default_https_port() -> None:
     """Accept the equivalent vendor endpoint with an explicit HTTPS port."""
     client = HcbSoapClient("https://api.synovia.com:443/SynoviaApi.svc")
     assert client._url == "https://api.synovia.com:443/SynoviaApi.svc"
+
+
+@pytest.mark.parametrize("bad_param", ["PRIVATE\x00VALUE", 12345])
+async def test_invalid_xml_request_parameter_rejected_cleanly(
+    mock_session: MagicMock, bad_param: object
+) -> None:
+    """XML-incompatible or non-string request parameters raise safe ValueError."""
+    client = HcbSoapClient(session=mock_session)
+    with pytest.raises(ValueError, match="XML-compatible") as exc_info:
+        await client.get_school_id(bad_param)  # type: ignore[arg-type]
+    assert "PRIVATE" not in str(exc_info.value)
 
 
 @patch("hcb_soap_client.hcb_soap_client.aiohttp.ClientSession")
@@ -243,6 +303,7 @@ async def test_redirects_and_errors_do_not_expose_private_response(
 ) -> None:
     """Disable redirects on both session paths and never read error bodies."""
     session = MagicMock()
+    session.closed = False
     response = session.post.return_value.__aenter__.return_value
     response.status = status
     response.content.read = AsyncMock(return_value=b"PRIVATE_RESPONSE")
@@ -266,21 +327,46 @@ async def test_redirects_and_errors_do_not_expose_private_response(
     [
         ("school", "<PRIVATE_RESPONSE"),
         ("school", "<Root><Customer ID='123' /></Root>"),
+        ("school", '<Root><Status Code="0" /></Root>'),
+        ("school", '<Root><Status Code="0" /><Customer ID="   " /></Root>'),
         (
             "parent",
-            '<Root><TimeOfDay BeginTime="PRIVATE_RESPONSE" /></Root>',
+            '<Root><Status Code="0" /><Account ID="" /></Root>',
         ),
         (
             "parent",
-            '<Root><TimeOfDay BeginTime="12" /></Root>',
+            (
+                '<Root><Status Code="0" /><Account ID="1" />'
+                '<TimeOfDay BeginTime="PRIVATE_RESPONSE" /></Root>'
+            ),
+        ),
+        (
+            "parent",
+            (
+                '<Root><Status Code="0" /><Account ID="1" />'
+                '<TimeOfDay BeginTime="12" /></Root>'
+            ),
         ),
         (
             "stops",
-            '<Root><VehicleLocation LogTime="PRIVATE_RESPONSE" /></Root>',
+            (
+                '<Root><Status Code="0" />'
+                '<VehicleLocation LogTime="PRIVATE_RESPONSE" /></Root>'
+            ),
         ),
         (
             "stops",
-            '<Root><VehicleLocation Speed="PRIVATE_RESPONSE" /></Root>',
+            (
+                '<Root><Status Code="0" />'
+                '<VehicleLocation Speed="PRIVATE_RESPONSE" /></Root>'
+            ),
+        ),
+        (
+            "stops",
+            (
+                '<!DOCTYPE foo [<!ENTITY x "PRIVATE_RESPONSE">]>'
+                '<Root><Status Code="0" /></Root>'
+            ),
         ),
     ],
 )
@@ -289,7 +375,7 @@ async def test_malformed_api_response_has_safe_error(
 ) -> None:
     """Keep rejected XML and validation inputs out of API errors and tracebacks."""
     response = mock_session.post.return_value.__aenter__.return_value
-    response.content.read = AsyncMock(return_value=payload.encode())
+    response.content.read = AsyncMock(side_effect=[payload.encode(), b""])
     client = HcbSoapClient(session=mock_session)
     requests = {
         "school": lambda: client.get_school_id(SCHOOL_CODE),
@@ -298,62 +384,80 @@ async def test_malformed_api_response_has_safe_error(
             SCHOOL_ID, ACCOUNT_ID, STUDENT_ONE_ID, HcbSoapClient.AM_ID
         ),
     }
-    with pytest.raises(HcbApiError, match="Unable to parse API response") as exc_info:
+    with pytest.raises(HcbParseError, match="Unable to parse API response") as exc_info:
         await requests[method]()
     assert "PRIVATE_RESPONSE" not in "".join(traceback.format_exception(exc_info.value))
     assert exc_info.value.status_code is None
 
 
-async def test_soap_fault_raises_api_error(mock_session: MagicMock) -> None:
-    """SOAP Fault elements raise HcbApiError without leaking fault details."""
+async def test_soap_fault_raises_status_error(mock_session: MagicMock) -> None:
+    """SOAP Fault elements raise HcbStatusError without leaking fault details."""
     payload = (
         b'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
         b"<s:Body><s:Fault><faultstring>PRIVATE_FAULT</faultstring></s:Fault>"
         b"</s:Body></s:Envelope>"
     )
     response = mock_session.post.return_value.__aenter__.return_value
-    response.content.read = AsyncMock(return_value=payload)
+    response.content.read = AsyncMock(side_effect=[payload, b""])
     client = HcbSoapClient(session=mock_session)
 
-    with pytest.raises(HcbApiError, match="SOAP API returned a fault") as exc_info:
+    with pytest.raises(HcbStatusError, match="SOAP API returned a fault") as exc_info:
         await client.get_school_id(SCHOOL_CODE)
     assert "PRIVATE_FAULT" not in str(exc_info.value)
 
 
-async def test_nonzero_status_raises_api_error(mock_session: MagicMock) -> None:
-    """Non-zero API Status codes raise HcbApiError instead of silent empty results."""
+@pytest.mark.parametrize("code", ["1", "ERR_AUTH"])
+async def test_nonzero_status_raises_status_error(
+    mock_session: MagicMock, code: str
+) -> None:
+    """Non-zero API Status codes raise HcbStatusError with api_status_code."""
     payload = (
-        b'<SynoviaApi xmlns="Synovia.Api">'
-        b'<Status Code="1" Message="PRIVATE_INVALID_LOGIN" />'
-        b"</SynoviaApi>"
-    )
+        f'<SynoviaApi xmlns="Synovia.Api">'
+        f'<Status Code="{code}" Message="PRIVATE_INVALID_LOGIN" />'
+        f"</SynoviaApi>"
+    ).encode()
     response = mock_session.post.return_value.__aenter__.return_value
-    response.content.read = AsyncMock(return_value=payload)
+    response.content.read = AsyncMock(side_effect=[payload, b""])
     client = HcbSoapClient(session=mock_session)
 
-    with pytest.raises(HcbApiError, match="non-success status") as exc_info:
+    with pytest.raises(HcbStatusError, match="non-success status") as exc_info:
         await client.get_parent_info(SCHOOL_ID, USER_NAME, PASSWORD)
+    assert exc_info.value.api_status_code == code
     assert "PRIVATE_INVALID_LOGIN" not in str(exc_info.value)
 
 
 async def test_oversized_response_rejected(mock_session: MagicMock) -> None:
-    """Responses exceeding MAX_RESPONSE_BYTES raise HcbApiError."""
-    from hcb_soap_client.hcb_soap_client import MAX_RESPONSE_BYTES  # noqa: PLC0415
-
+    """Responses exceeding MAX_RESPONSE_BYTES across chunks raise HcbApiError."""
     response = mock_session.post.return_value.__aenter__.return_value
-    response.content.read = AsyncMock(return_value=b"x" * (MAX_RESPONSE_BYTES + 1))
+    chunk_size = 64 * 1024
+    num_chunks = (MAX_RESPONSE_BYTES // chunk_size) + 1
+    response.content.read = AsyncMock(side_effect=[b"x" * chunk_size] * num_chunks)
     client = HcbSoapClient(session=mock_session)
 
     with pytest.raises(HcbApiError, match="maximum allowed size"):
         await client.get_school_id(SCHOOL_CODE)
 
 
+async def test_oversized_content_length_rejected_upfront(
+    mock_session: MagicMock,
+) -> None:
+    """Uncompressed responses declaring Content-Length > limit fail before reading."""
+    response = mock_session.post.return_value.__aenter__.return_value
+    response.content_length = MAX_RESPONSE_BYTES + 1
+    response.headers = {}
+    client = HcbSoapClient(session=mock_session)
+
+    with pytest.raises(HcbApiError, match="maximum allowed size"):
+        await client.get_school_id(SCHOOL_CODE)
+    response.content.read.assert_not_awaited()
+
+
 async def test_transport_error_wrapped(mock_session: MagicMock) -> None:
-    """Network and timeout exceptions are normalized into HcbApiError."""
+    """Network and timeout exceptions are normalized into HcbConnectionError."""
     mock_session.post.return_value.__aenter__.side_effect = TimeoutError("timed out")
     client = HcbSoapClient(session=mock_session)
 
-    with pytest.raises(HcbApiError, match="network or timeout error"):
+    with pytest.raises(HcbConnectionError, match="network or timeout error"):
         await client.get_school_id(SCHOOL_CODE)
 
 
@@ -376,6 +480,31 @@ async def _serve(
     finally:
         await runner.cleanup()
         server_socket.close()
+
+
+async def test_chunked_streaming_response_reassembled() -> None:
+    """Multi-chunk HTTP streaming responses are read completely until EOF."""
+    xml_bytes = read_file("s1158_AM.xml").encode()
+
+    async def chunked_handler(request: web.Request) -> web.StreamResponse:
+        await request.read()
+        resp = web.StreamResponse(status=200)
+        await resp.prepare(request)
+        # Write payload in tiny chunks to force multiple StreamReader.read() iterations
+        step = 32
+        for i in range(0, len(xml_bytes), step):
+            await resp.write(xml_bytes[i : i + step])
+        await resp.write_eof()
+        return resp
+
+    async with _serve(chunked_handler) as url, HcbSoapClient() as client:
+        client._url = url
+        stop_response = await client.get_stop_info(
+            SCHOOL_ID, ACCOUNT_ID, STUDENT_ONE_ID, HcbSoapClient.AM_ID
+        )
+
+    assert stop_response.vehicle_location is not None
+    assert len(stop_response.student_stops) == 2
 
 
 @pytest.mark.parametrize("status", [307, 308])

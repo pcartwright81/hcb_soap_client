@@ -1,19 +1,19 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hcb_soap_client"
-version = "0.2.0"
+version = "0.3.0"
 description = "Soap client for Here Comes the Bus"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Patrick Cartwright", email = "pcartwright1981@gmail.com"}
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 requires-python = ">=3.14"
@@ -21,7 +21,6 @@ dependencies = [
     "aiohttp>=3.14.5",
     "pydantic>=2.12.0,<3.0.0",
     "lxml>=6.2.1",
-    "python-dateutil>=2.9.0",
 ]
 
 [project.optional-dependencies]
@@ -32,7 +31,9 @@ test = [
     "pytest-cov>=6.3.0",
 ]
 dev = [
+    "mypy>=1.15.0",
     "ruff>=0.9.0",
+    "types-lxml>=2026.2.16",
 ]
 
 [project.urls]
@@ -41,6 +42,16 @@ Repository = "https://github.com/pcartwright81/hcb_soap_client"
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["hcb_soap_client*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+hcb_soap_client = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["hcb_soap_client"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
