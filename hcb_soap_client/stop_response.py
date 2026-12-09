@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING, Self
 
 from lxml import etree
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ._parsing import (
     NSMAP,
@@ -17,7 +17,6 @@ from ._parsing import (
     OptionalTimeStr,
     XmlModel,
     YNBool,
-    xpath_element,
     xpath_elements,
 )
 
@@ -25,6 +24,8 @@ if TYPE_CHECKING:
     from lxml.etree import _Element
 
 _LOGGER = logging.getLogger(__name__)
+
+MAX_STUDENT_STOPS = 500
 
 _GET_STOPS_XPATH = etree.XPath(
     "./api:GetStudentStopsAndScans/api:GetStudentStops", namespaces=NSMAP
@@ -35,12 +36,25 @@ _STUDENT_STOP_XPATH = etree.XPath(
 )
 
 
-class StudentStop(ImmutableModel):
+class _CoordinateModel(ImmutableModel):
+    """Base model enforcing complete latitude/longitude coordinate pairs."""
+
+    latitude: OptionalFloatStr = Field(default=None, ge=-90.0, le=90.0, repr=False)
+    longitude: OptionalFloatStr = Field(default=None, ge=-180.0, le=180.0, repr=False)
+
+    @model_validator(mode="after")
+    def _validate_coordinate_pair(self) -> Self:
+        """Ensure latitude and longitude are either both present or both None."""
+        if (self.latitude is None) != (self.longitude is None):
+            msg = "latitude and longitude must either both be set or both be None."
+            raise ValueError(msg)
+        return self
+
+
+class StudentStop(_CoordinateModel):
     """Define a student stop."""
 
     name: str = Field(repr=False)
-    latitude: OptionalFloatStr = Field(default=None, ge=-90.0, le=90.0, repr=False)
-    longitude: OptionalFloatStr = Field(default=None, ge=-180.0, le=180.0, repr=False)
     start_time: OptionalTimeStr = None
     stop_type: str
     substitute_vehicle_name: str = Field(repr=False)
@@ -78,12 +92,10 @@ class StudentStop(ImmutableModel):
         )
 
 
-class VehicleLocation(ImmutableModel):
+class VehicleLocation(_CoordinateModel):
     """Define a student vehicle location."""
 
     name: str = Field(repr=False)
-    latitude: OptionalFloatStr = Field(default=None, ge=-90.0, le=90.0, repr=False)
-    longitude: OptionalFloatStr = Field(default=None, ge=-180.0, le=180.0, repr=False)
     log_time: OptionalDateTimeStr = None
     ignition: YNBool
     latent: YNBool
@@ -119,15 +131,16 @@ class StopResponse(XmlModel):
     """Define a stop object."""
 
     vehicle_location: VehicleLocation | None
-    student_stops: list[StudentStop]
+    student_stops: tuple[StudentStop, ...]
 
     @classmethod
     def from_api_root(cls, api_root: _Element) -> Self:
         """Create a new instance from a validated SynoviaApi XML element."""
-        stops_container = xpath_element(api_root, _GET_STOPS_XPATH)
-        if stops_container is None:
-            msg = "Missing GetStudentStops payload in API response."
+        stops_containers = xpath_elements(api_root, _GET_STOPS_XPATH)
+        if len(stops_containers) != 1:
+            msg = "Missing or ambiguous GetStudentStops payload in API response."
             raise ValueError(msg)
+        stops_container = stops_containers[0]
 
         vehicle_elems = xpath_elements(stops_container, _VEHICLE_LOCATION_XPATH)
         if len(vehicle_elems) > 1:
@@ -140,6 +153,9 @@ class StopResponse(XmlModel):
         )
 
         stop_elements = xpath_elements(stops_container, _STUDENT_STOP_XPATH)
-        student_stops = [StudentStop.from_element(e) for e in stop_elements]
+        if len(stop_elements) > MAX_STUDENT_STOPS:
+            msg = "Too many StudentStop elements in API response."
+            raise ValueError(msg)
+        student_stops = tuple(StudentStop.from_element(e) for e in stop_elements)
 
         return cls(vehicle_location=vehicle_location, student_stops=student_stops)

@@ -164,7 +164,7 @@ Get bus stop information and current vehicle location for a student.
 ### Exceptions
 
 - `HcbApiError`: Base exception (`status_code: int | None`, `api_status_code: str | None`)
-- `HcbConnectionError(HcbApiError)`: Network, TLS, or timeout failures
+- `HcbConnectionError(HcbApiError)`: Network, TLS, or timeout failures (`error_kind: Literal["timeout", "tls", "network"]`)
 - `HcbHttpError(HcbApiError)`: Non-2xx HTTP responses or redirects
 - `HcbResponseTooLargeError(HcbApiError)`: Compressed or decompressed response exceeded `MAX_RESPONSE_BYTES`
 - `HcbStatusError(HcbApiError)`: SOAP faults or non-zero API `<Status Code>`
@@ -172,13 +172,13 @@ Get bus stop information and current vehicle location for a student.
 
 ### Response Models
 
-All response models are immutable Pydantic `BaseModel` instances (`frozen=True`, `extra="forbid"`).
+All response models are deeply immutable Pydantic `BaseModel` instances (`frozen=True`, `extra="forbid"`).
 
 #### `AccountResponse`
 
 - `account_id: str`
-- `students: list[Student]`
-- `times: list[TimeOfDay]`
+- `students: tuple[Student, ...]`
+- `times: tuple[TimeOfDay, ...]`
 - `get_time_of_day(name: str) -> TimeOfDay | None`
 
 #### `Student`
@@ -197,7 +197,7 @@ All response models are immutable Pydantic `BaseModel` instances (`frozen=True`,
 #### `StopResponse`
 
 - `vehicle_location: VehicleLocation | None`
-- `student_stops: list[StudentStop]`
+- `student_stops: tuple[StudentStop, ...]`
 
 #### `StudentStop`
 
